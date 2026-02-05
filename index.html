@@ -1,0 +1,453 @@
+<!--
+  Pomodoro Timer - Single-file deployment build
+
+  Architecture:
+  - State: Single source of truth in `state` (isRunning, remainingTime, totalSeconds).
+    One `intervalId` for the countdown; always cleared before starting a new interval.
+  - Flow: User actions (Start/Pause/Reset/duration change) update state and call
+    stopInterval/startInterval/render as needed. tick() runs every 1s when running.
+  - UI: render() syncs DOM (timer text, progress bar, aria-valuenow). Progress bar
+    uses CSS transition for smooth width updates. Alarm: HTML audio first, Web Audio
+    beep as fallback if play() fails.
+  - Cleanup: beforeunload/pagehide clear the interval and close any AudioContext
+    to prevent leaks when the page is closed or hidden.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pomodoro Timer</title>
+  <style>
+    /* ---- Variables ---- */
+    :root {
+      --color-bg: #f4f4f0;
+      --color-surface: #fff;
+      --color-text: #2d2d2d;
+      --color-text-strong: #1a1a1a;
+      --color-muted: #6b6b6b;
+      --color-muted-light: #8a8a8a;
+      --color-border: #e2e2de;
+      --color-accent: #c45c4a;
+      --color-accent-hover: #a84d3d;
+      --color-accent-subtle: rgba(196, 92, 74, 0.08);
+      --color-neutral: #eaeae6;
+      --color-neutral-hover: #ddd;
+      --radius: 10px;
+      --radius-card: 20px;
+      --radius-sm: 6px;
+      --shadow-card: 0 4px 24px rgba(0,0,0,0.06), 0 1px 3px rgba(0,0,0,0.04);
+      --shadow-card-hover: 0 8px 40px rgba(0,0,0,0.08), 0 2px 6px rgba(0,0,0,0.04);
+      --shadow-btn: 0 2px 10px rgba(196, 92, 74, 0.25);
+      --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --touch-min: 44px;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+    }
+
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0,0,0,0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @keyframes cardEnter {
+      from { opacity: 0; transform: translateY(16px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes timerPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.92; }
+    }
+    @keyframes messageIn {
+      from { opacity: 0; transform: scale(0.96); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    body {
+      font-family: var(--font);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: var(--color-bg);
+      color: var(--color-text);
+      padding: clamp(0.75rem, 3vw, 1.5rem);
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .card {
+      background: var(--color-surface);
+      border-radius: var(--radius-card);
+      padding: clamp(1.5rem, 5vw, 2.75rem);
+      max-width: 420px;
+      width: 100%;
+      box-shadow: var(--shadow-card);
+      text-align: center;
+      animation: cardEnter 0.5s var(--ease-out) forwards;
+      transition: box-shadow 0.3s var(--ease-out);
+    }
+    .card:hover { box-shadow: var(--shadow-card-hover); }
+
+    .app-heading {
+      margin-bottom: 0.25rem;
+      font-size: clamp(1.75rem, 5vw, 2rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--color-text-strong);
+    }
+    .app-tagline {
+      font-size: 0.8125rem;
+      color: var(--color-muted);
+      margin-bottom: 1.5rem;
+      font-weight: 500;
+    }
+    .features {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      justify-content: center;
+      margin-bottom: 1.5rem;
+      font-size: 0.75rem;
+      color: var(--color-muted-light);
+    }
+    .features span {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .features span::before {
+      content: '';
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--color-accent);
+      opacity: 0.7;
+    }
+
+    .session-label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--color-muted);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin-bottom: 0.5rem;
+    }
+
+    .duration-row { margin-bottom: 1.25rem; }
+
+    .duration-row select {
+      font-size: 0.875rem;
+      min-height: var(--touch-min);
+      padding: 0.5rem 2.25rem 0.5rem 0.75rem;
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius);
+      background: var(--color-surface);
+      color: var(--color-text);
+      cursor: pointer;
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23666' d='M6 8L2 4h8z'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 0.6rem center;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    .duration-row select:hover:not(:disabled) { border-color: #bbb; }
+    .duration-row select:focus {
+      outline: none;
+      border-color: var(--color-accent);
+      box-shadow: 0 0 0 3px var(--color-accent-subtle);
+    }
+    .duration-row select:disabled { opacity: 0.6; cursor: not-allowed; }
+
+    .progress-track {
+      height: 8px;
+      background: var(--color-neutral);
+      border-radius: 4px;
+      margin-bottom: 1.5rem;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 100%;
+      background: linear-gradient(90deg, var(--color-accent) 0%, #d46a5a 100%);
+      border-radius: 4px;
+      transition: width 0.8s var(--ease-out);
+      transform-origin: left;
+    }
+
+    .timer-wrap {
+      padding: 1rem 0;
+      margin-bottom: 0.5rem;
+    }
+    .timer {
+      font-size: clamp(3rem, 12vw, 4.5rem);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      min-height: 4rem;
+      color: var(--color-text-strong);
+      letter-spacing: -0.02em;
+      transition: opacity 0.3s ease;
+    }
+    .card.running .timer {
+      animation: timerPulse 2s var(--ease-in-out) infinite;
+    }
+
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      justify-content: center;
+      flex-wrap: wrap;
+      margin-bottom: 1.25rem;
+    }
+
+    .btn {
+      min-height: var(--touch-min);
+      min-width: var(--touch-min);
+      padding: 0.75rem 1.5rem;
+      border: none;
+      border-radius: var(--radius);
+      font-size: 0.9375rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.25s var(--ease-out), transform 0.2s var(--ease-out), box-shadow 0.25s var(--ease-out);
+    }
+    .btn:hover:not(:disabled) {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-btn);
+    }
+    .btn:active:not(:disabled) {
+      transform: translateY(0);
+      transition-duration: 0.1s;
+    }
+    .btn:focus {
+      outline: none;
+      box-shadow: 0 0 0 3px var(--color-accent-subtle);
+    }
+    .btn-start { background: var(--color-accent); color: #fff; }
+    .btn-start:hover:not(:disabled) { background: var(--color-accent-hover); }
+    .btn-pause, .btn-reset { background: var(--color-neutral); color: var(--color-text); }
+    .btn-pause:hover:not(:disabled), .btn-reset:hover:not(:disabled) { background: var(--color-neutral-hover); }
+
+    .message {
+      font-size: 0.9375rem;
+      font-weight: 500;
+      color: var(--color-accent);
+      min-height: 1.5rem;
+      transition: opacity 0.2s ease;
+    }
+    .message.visible {
+      animation: messageIn 0.35s var(--ease-out) forwards;
+    }
+
+    .footer {
+      margin-top: 1.75rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--color-border);
+      font-size: 0.75rem;
+      color: var(--color-muted-light);
+    }
+  </style>
+</head>
+<body>
+  <main class="card" id="card" role="main" aria-label="Pomodoro focus session timer">
+    <h1 class="app-heading">Pomodoro</h1>
+    <p class="app-tagline">Focus timer for deep work</p>
+    <div class="features" aria-hidden="true">
+      <span>Flexible duration</span>
+      <span>Progress bar</span>
+      <span>Sound alert</span>
+      <span>No sign-up</span>
+    </div>
+    <p class="session-label" id="sessionLabel">Focus Session</p>
+    <div class="duration-row">
+      <label for="durationSelect" class="visually-hidden">Session duration</label>
+      <select id="durationSelect" aria-label="Session duration in minutes">
+        <option value="15">15 minutes</option>
+        <option value="25" selected>25 minutes</option>
+        <option value="45">45 minutes</option>
+      </select>
+    </div>
+    <div class="progress-track" id="progressTrack" role="progressbar" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" aria-label="Time remaining in session">
+      <div class="progress-fill" id="progressFill"></div>
+    </div>
+    <div class="timer-wrap">
+      <div class="timer" id="timer" aria-live="polite" aria-atomic="true" aria-label="Remaining time">25:00</div>
+    </div>
+    <div class="controls">
+      <button type="button" class="btn btn-start" id="btnStart" aria-label="Start timer">Start</button>
+      <button type="button" class="btn btn-pause" id="btnPause" aria-label="Pause timer">Pause</button>
+      <button type="button" class="btn btn-reset" id="btnReset" aria-label="Reset timer to full duration">Reset</button>
+    </div>
+    <div class="message" id="message" role="status" aria-live="polite" aria-atomic="true"></div>
+    <p class="footer" id="footer">25 minute deep work timer</p>
+  </main>
+
+  <audio id="alarm" preload="auto" aria-hidden="true"></audio>
+
+  <script>
+    // ---------- Timer state (single source of truth) ----------
+    const state = {
+      isRunning: false,
+      remainingTime: 25 * 60,
+      totalSeconds: 25 * 60  // session length for progress bar
+    };
+    let intervalId = null; // Only one interval; cleared before any new start
+    let alarmAudioContext = null; // Closed on unload to prevent leak
+
+    const timerEl = document.getElementById('timer');
+    const messageEl = document.getElementById('message');
+    const progressFill = document.getElementById('progressFill');
+    const progressTrack = document.getElementById('progressTrack');
+    const btnStart = document.getElementById('btnStart');
+    const btnPause = document.getElementById('btnPause');
+    const btnReset = document.getElementById('btnReset');
+    const durationSelect = document.getElementById('durationSelect');
+    const footerEl = document.getElementById('footer');
+    const alarmEl = document.getElementById('alarm');
+    const cardEl = document.getElementById('card');
+
+    function getSelectedSeconds() {
+      return parseInt(durationSelect.value, 10) * 60;
+    }
+
+    function updateDurationUI() {
+      durationSelect.disabled = state.isRunning;
+      footerEl.textContent = durationSelect.value + ' minute deep work timer';
+    }
+
+    // ---------- Interval control (guarantee only one setInterval) ----------
+    function stopInterval() {
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+      state.isRunning = false;
+      if (cardEl) cardEl.classList.remove('running');
+      updateDurationUI();
+    }
+
+    function startInterval() {
+      if (state.isRunning) return;
+      stopInterval();
+      state.isRunning = true;
+      if (cardEl) cardEl.classList.add('running');
+      durationSelect.disabled = true;
+      intervalId = setInterval(tick, 1000);
+    }
+
+    // ---------- UI update ----------
+    function formatTime(sec) {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return m + ':' + String(s).padStart(2, '0');
+    }
+
+    function render() {
+      timerEl.textContent = formatTime(state.remainingTime);
+      var pct = state.totalSeconds > 0 ? (state.remainingTime / state.totalSeconds) * 100 : 100;
+      progressFill.style.width = pct + '%';
+      progressTrack.setAttribute('aria-valuenow', Math.round(pct));
+    }
+
+    function playAlarm() {
+      alarmEl.currentTime = 0;
+      var played = alarmEl.play();
+      if (played && played.catch) {
+        played.catch(function() {
+          try {
+            var Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            var ctx = new Ctx();
+            alarmAudioContext = ctx;
+            var osc = ctx.createOscillator();
+            var g = ctx.createGain();
+            osc.connect(g);
+            g.connect(ctx.destination);
+            osc.frequency.value = 523;
+            osc.type = 'sine';
+            g.gain.setValueAtTime(0.15, ctx.currentTime);
+            g.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.3);
+            osc.start(ctx.currentTime);
+            osc.stop(ctx.currentTime + 0.3);
+            osc.onended = function() {
+              try { ctx.close(); } catch (e) {}
+              if (alarmAudioContext === ctx) alarmAudioContext = null;
+            };
+          } catch (e) {}
+        });
+      }
+    }
+
+    function tick() {
+      state.remainingTime--;
+      render();
+      if (state.remainingTime <= 0) {
+        stopInterval();
+        messageEl.textContent = "Time's up!";
+        messageEl.classList.add('visible');
+        playAlarm();
+      }
+    }
+
+    // ---------- Event listeners ----------
+    btnStart.addEventListener('click', function() {
+      if (state.remainingTime <= 0) {
+        state.remainingTime = getSelectedSeconds();
+        state.totalSeconds = getSelectedSeconds();
+      }
+      messageEl.textContent = '';
+      messageEl.classList.remove('visible');
+      render();
+      startInterval();
+    });
+
+    btnPause.addEventListener('click', function() {
+      stopInterval();
+    });
+
+    btnReset.addEventListener('click', function() {
+      stopInterval();
+      state.remainingTime = getSelectedSeconds();
+      state.totalSeconds = getSelectedSeconds();
+      messageEl.textContent = '';
+      messageEl.classList.remove('visible');
+      render();
+    });
+
+    durationSelect.addEventListener('change', function() {
+      if (!state.isRunning) {
+        state.remainingTime = getSelectedSeconds();
+        state.totalSeconds = getSelectedSeconds();
+        render();
+        updateDurationUI();
+      }
+    });
+
+    function cleanup() {
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+      state.isRunning = false;
+      if (alarmAudioContext) {
+        try { alarmAudioContext.close(); } catch (e) {}
+        alarmAudioContext = null;
+      }
+    }
+
+    window.addEventListener('beforeunload', cleanup);
+    window.addEventListener('pagehide', cleanup);
+
+    render();
+    updateDurationUI();
+  </script>
+</body>
+</html>
